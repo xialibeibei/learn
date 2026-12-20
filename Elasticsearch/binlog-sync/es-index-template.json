@@ -1,0 +1,39 @@
+{
+  "index_patterns": ["product*"],
+  "priority": 200,
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 0,
+      "refresh_interval": "1s"
+    },
+    "mappings": {
+      "dynamic": "strict",
+      "properties": {
+        "id": { "type": "long" },
+        "sku": { "type": "keyword" },
+        "name": {
+          "type": "text",
+          "fields": {
+            "keyword": { "type": "keyword", "ignore_above": 64 }
+          }
+        },
+        "category": { "type": "keyword" },
+        "price": { "type": "double" },
+        "stock": { "type": "integer" },
+        "status": { "type": "byte" },
+        "description": { "type": "text" },
+        "created_at": {
+          "type": "date",
+          "format": "epoch_millis||strict_date_optional_time"
+        },
+        "updated_at": {
+          "type": "date",
+          "format": "epoch_millis||strict_date_optional_time"
+        },
+        "@timestamp": { "type": "date" },
+        "tags": { "type": "keyword" }
+      }
+    }
+  }
+}

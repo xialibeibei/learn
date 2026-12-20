@@ -1,0 +1,94 @@
+# feed demo 配置文件
+#
+# 加载优先级: 环境变量 > 本文件 > 代码内置默认值
+# 可用环境变量:
+#   FEED_SERVER_ADDR       如 :8081
+#   FEED_MYSQL_DSN
+#   FEED_REDIS_ADDR
+#   FEED_REDIS_PASSWORD
+#   FEED_BIGV_THRESHOLD    大 V 粉丝阈值, 用于做推/拉的对照实验
+#   FEED_FANOUT_ENABLED    true / false
+
+server:
+  addr: ":8081"
+  readTimeout: 5s
+  writeTimeout: 10s
+  shutdownTimeout: 10s
+
+mysql:
+  dsn: "feed:feed@tcp(127.0.0.1:3311)/feed_db?parseTime=true&charset=utf8mb4&loc=Local&timeout=3s&readTimeout=5s&writeTimeout=5s"
+  maxOpenConns: 64
+  maxIdleConns: 16
+  connMaxLifetime: 30m
+
+redis:
+  addr: "127.0.0.1:6382"
+  password: ""
+  db: 0
+  poolSize: 64
+  dialTimeout: 2s
+  readTimeout: 1s
+  writeTimeout: 1s
+
+feed:
+  # 雪花 ID 的节点号, 多实例部署时必须各不相同
+  nodeID: 1
+
+  # ---- 推拉分界线 ----
+  # 粉丝数 >= 该值的作者不做写扩散, 只写自己的发件箱, 由读取方归并。
+  # 调成极大值(如 999999999)就退化成纯推模型, 调成 0 就退化成纯拉模型,
+  # 用来做对照实验非常直观。
+  bigVFansThreshold: 10000
+
+  # ---- 防大 Key 的硬约束 ----
+  # 收件箱保留的最大条数。关注了几千人的重度用户, 不设上限会迅速膨胀成大 Key,
+  # 一次 ZRANGE 就能拖慢整个分片。
+  inboxMaxLen: 300
+  # 发件箱保留条数, 更早的内容回源 DB
+  outboxMaxLen: 1000
+
+  # 关注瞬间回补的历史条数。设为 0 可以直观体验「关注完关注页一片空白」的问题。
+  backfillCount: 20
+
+  # 一页时间线的条数
+  pageSize: 20
+  # 单次读取最多归并多少个大 V 的发件箱 —— 这是读扩散那一路的成本上限,
+  # 关注了 500 个大 V 的用户如果每次全量归并, 读放大会失控。
+  maxBigVPerRead: 50
+  # 「我关注的大 V 列表」的缓存时长。这是读时间线路径上唯一一次数据库访问,
+  # 关注/取关会主动失效, 所以 TTL 只是兜底, 不必设得很短。
+  bigVCacheTTL: 60s
+
+  requestTimeout: 3s
+
+  # ---- 已读去重 ----
+  # 关掉后下拉刷新会反复刷到同一批内容, 可以直观体会去重的必要性
+  seenFilterEnabled: true
+  # 曝光记录保留时长, 超过之后同一条内容可以再次出现
+  seenTTL: 168h
+  # 单用户曝光记录条数上限, 同样是防大 Key 的约束
+  seenMaxLen: 2000
+
+  # ---- 收件箱现场重建 ----
+  # 用于两种场景: 不活跃用户回归登录、收件箱被 LRU 淘汰后重建。
+  # 做法是临时切到拉模型, 把关注的普通作者发件箱归并一次写回收件箱。
+  rebuildMaxAuthors: 200
+  rebuildPerAuthor: 20
+
+fanout:
+  # 关掉后审核通过的视频只进作者发件箱, 不进粉丝收件箱,
+  # 便于观察「任务已入库但尚未扩散」的中间态。
+  enabled: true
+  workers: 4
+  # 每批拉取的粉丝数, 同时也是一次 pipeline 的命令批量。
+  # 太小则往返次数多, 太大则单次 pipeline 阻塞 Redis, 1000 是个稳妥值。
+  batchSize: 1000
+  # 批与批之间的间隔, 这就是扩散限速。
+  # 不限速时, 一个百万粉账号的扩散会瞬间打满 Redis 分片, 拖垮全站读取。
+  batchInterval: 5ms
+  # 无任务时的轮询间隔
+  pollInterval: 200ms
+  # 失败后的最大重试次数, 超过则置为失败并告警(不能无限重试)
+  maxRetry: 3
+  # 只扩散给活跃粉丝。关掉它可以对比出「给僵尸粉丝白写」浪费了多少写入和内存。
+  onlyActiveFans: true

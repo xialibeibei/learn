@@ -1,0 +1,57 @@
+# im demo 配置
+#
+# 优先级: 环境变量 > 本文件 > 代码内置默认值。
+# 敏感信息(DSN、密码)生产上应当只走环境变量, 不落在仓库里。
+
+server:
+  addr: ":8082"
+  readTimeout: 5s
+  # 这里刻意没有 writeTimeout: /connect 是 SSE 长连接, 配了写超时会被定期掐断
+  shutdownTimeout: 10s
+
+mysql:
+  dsn: "im:im@tcp(127.0.0.1:3312)/im_db?parseTime=true&charset=utf8mb4&loc=Local&timeout=3s&readTimeout=3s&writeTimeout=3s"
+  maxOpenConns: 64
+  maxIdleConns: 16
+  connMaxLifetime: 30m
+
+redis:
+  addr: "127.0.0.1:6383"
+  password: ""
+  db: 0
+  poolSize: 64
+  dialTimeout: 2s
+  readTimeout: 1s
+  writeTimeout: 1s
+
+im:
+  # 雪花 ID 节点号, 多实例部署时必须各不相同
+  nodeID: 1
+  # 单条文本消息的最大字符数
+  maxContentLen: 2000
+  # 一次增量同步最多返回多少条, 剩下的靠 hasMore 让客户端接着拉
+  syncPageSize: 200
+  # 按会话翻历史消息的每页条数
+  historyPageSize: 20
+  requestTimeout: 3s
+
+gateway:
+  # 本网关实例标识, 会写进路由表。多实例部署时投递方据此决定转发到哪台机器
+  instanceID: "gw-1"
+  # 路由表条目存活时间。必须大于 heartbeatInterval 的两倍, 否则在线用户会被误判离线
+  routeTTL: 30s
+  # 心跳兼路由续期间隔, 顺带用来发现对端已经消失的半开连接
+  heartbeatInterval: 10s
+  # 单条长连接的发送缓冲。满了就丢弃这次推送, 由 sync 补齐,
+  # 绝不让一个卡住的慢客户端阻塞整个投递流程
+  sendBuffer: 64
+
+redeliver:
+  # 改成 false 并让客户端不回 Delivery ACK, 就能观察到「只靠推送会丢消息」
+  enabled: true
+  interval: 1s
+  # 推送后等 Delivery ACK 的时长, 超过就重推
+  ackTimeout: 3s
+  # 同一条消息最多推几次。超过后不再推, 但**绝不删除**, 完全交给 sync 补齐
+  maxPushCount: 3
+  batchSize: 200

@@ -1,0 +1,57 @@
+# im demo 的依赖环境: MySQL + Redis
+#
+# 端口避开默认值, 也避开 seckill-demo(3310/6381) 与 feed-demo(3311/6382),
+# 三套 demo 可以同时跑。
+services:
+  mysql:
+    image: mysql:8.0.29
+    container_name: im-mysql
+    ports:
+      - 3312:3306
+    environment:
+      - MYSQL_ROOT_PASSWORD=123456
+      - MYSQL_DATABASE=im_db
+      - MYSQL_USER=im
+      - MYSQL_PASSWORD=im
+      - TZ=Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --max-connections=500
+      # 发消息事务里会按 user_id 升序抢两把行锁, 打开死锁日志便于观察
+      - --innodb-print-all-deadlocks=ON
+      - --default-authentication-plugin=mysql_native_password
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p123456"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: im-redis
+    ports:
+      - 6383:6379
+    command:
+      - redis-server
+      - --maxmemory
+      - 256mb
+      # 这里的 Redis 只存长连接路由表 —— 一份「谁连在哪台网关上」的软状态。
+      # 它天然带 TTL、丢了就当对方离线走重推与 sync 补齐, 所以 allkeys-lru 是安全的。
+      # 消息本体与 seq 一律落 MySQL, 绝不把「不能丢的东西」放在会被淘汰的地方。
+      - --maxmemory-policy
+      - allkeys-lru
+      - --appendonly
+      - "no"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  mysql_data:
+    driver: local

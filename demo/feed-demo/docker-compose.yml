@@ -1,0 +1,57 @@
+# feed demo 的依赖环境: MySQL + Redis
+#
+# 端口特意避开默认值, 也避开 seckill-demo 占用的 3310 / 6381, 两套 demo 可以同时跑。
+services:
+  mysql:
+    # 必须是 MySQL 8: 扩散任务的领取用到了 SELECT ... FOR UPDATE SKIP LOCKED
+    image: mysql:8.0.29
+    container_name: feed-mysql
+    ports:
+      - 3311:3306
+    environment:
+      - MYSQL_ROOT_PASSWORD=123456
+      - MYSQL_DATABASE=feed_db
+      - MYSQL_USER=feed
+      - MYSQL_PASSWORD=feed
+      - TZ=Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --max-connections=500
+      # 造数时单条 INSERT 会带 500 行, 放开包大小上限
+      - --max-allowed-packet=64M
+      - --default-authentication-plugin=mysql_native_password
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p123456"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: feed-redis
+    ports:
+      - 6382:6379
+    command:
+      - redis-server
+      - --maxmemory
+      - 512mb
+      # 收件箱被淘汰意味着用户刷不到内容, 但它不像库存那样会造成资损。
+      # 这里用 allkeys-lru 是刻意的: 时间线本就是可重建的缓存型数据,
+      # 真丢了可以靠发件箱 + DB 回源重建, 详见 README 的「收件箱被淘汰怎么办」。
+      - --maxmemory-policy
+      - allkeys-lru
+      - --appendonly
+      - "no"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  mysql_data:
+    driver: local

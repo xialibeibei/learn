@@ -1,0 +1,87 @@
+# multi-cache demo 配置文件
+#
+# 加载优先级: 环境变量 > 本文件 > 代码内置默认值
+# 可用环境变量:
+#   MC_SERVER_ADDR        如 :8084, 起第二个实例时用
+#   MC_NODE_ID            如 node-2, 多实例必须各不相同
+#   MC_MYSQL_DSN
+#   MC_REDIS_ADDR
+#   MC_REDIS_PASSWORD
+#   MC_L1_ENABLED         true / false
+#   MC_L1_TTL             如 30s, 放大层间不一致窗口用
+#   MC_BROADCAST_ENABLED  true / false
+#   MC_DB_LATENCY         如 300ms, 复现慢回源时序问题用
+#   MC_TOMBSTONE_WINDOW   如 2s, 与 MC_DB_LATENCY 配合演示墓碑窗口是否够长
+
+server:
+  addr: ":8083"
+  readTimeout: 5s
+  writeTimeout: 10s
+  shutdownTimeout: 10s
+  requestTimeout: 3s
+
+mysql:
+  dsn: "cache:cache@tcp(127.0.0.1:3313)/cache_db?parseTime=true&charset=utf8mb4&loc=Local&timeout=3s&readTimeout=5s&writeTimeout=5s"
+  maxOpenConns: 64
+  maxIdleConns: 16
+  connMaxLifetime: 30m
+
+redis:
+  addr: "127.0.0.1:6384"
+  password: ""
+  db: 0
+  poolSize: 64
+  dialTimeout: 2s
+  readTimeout: 1s
+  writeTimeout: 1s
+
+cache:
+  # 实例标识, 会写进失效广播消息, 用于跳过自己发出的消息。多实例必须各不相同。
+  nodeID: "node-1"
+
+  # ---- L1 进程内缓存 ----
+  # 关掉后退化成「只有 Redis」的单层缓存, 对比 /stats 里的 l2Hit 就能看出
+  # L1 到底替 Redis 挡掉了多少 QPS。
+  l1Enabled: true
+  # 条目上限。不设上限的进程内缓存等于内存泄漏, 而且现象滞后极难排查。
+  l1MaxEntries: 10000
+  # 分片数, 会向上取整到 2 的幂。单把全局锁会让本地缓存自己成为瓶颈。
+  l1Shards: 16
+  # 本地缓存 TTL —— 这就是层间不一致窗口的下界。
+  # 想直观看到「广播丢了会怎样」, 把它调到 30s 再关掉 broadcastEnabled。
+  l1TTL: 3s
+
+  # ---- L2 Redis ----
+  l2TTL: 10m
+  # TTL 随机抖动上限。批量预热或定时刷缓存最容易造出一批同时过期的 key,
+  # 抖动是防雪崩最廉价的手段。
+  l2TTLJitter: 60s
+  # 空值哨兵 TTL, 防缓存穿透。必须远小于 l2TTL:
+  # 数据后来被创建出来时, 不该让用户等一个完整缓存周期才看到。
+  nullTTL: 30s
+
+  # ---- 回源与降级 ----
+  loadTimeout: 2s
+  # Redis 故障期间允许直连 DB 的最大并发, 超出直接快速失败。
+  # 不限流的话, 「缓存不可用」会在几秒内升级成「数据库不可用」。
+  degradeMaxConcurrency: 32
+
+  # ---- 失效广播 ----
+  broadcastEnabled: true
+  invalidateChannel: "mc:invalidate"
+  # Redis 7.0+ 的 sharded pub/sub, 避免 Cluster 下 PUBLISH 向所有节点广播。
+  # 单机 Redis 下开不开都行, 集群部署建议打开。
+  shardedPubSub: false
+  # 墓碑保留时长, 必须覆盖一次慢回源的最大耗时(按回源耗时的 p99 定, 别拍脑袋)。
+  # 它用来拦住「失效之后才返回的慢回源」, 防止旧值被写回缓存驻留一整个 TTL。
+  # 窗口比回源耗时短会让墓碑形同虚设: 慢回源返回时墓碑已过期, 旧值照样写回。
+  # 拿 MC_TOMBSTONE_WINDOW=200ms + MC_DB_LATENCY=800ms 就能把这个失败态跑出来。
+  tombstoneWindow: 500ms
+  # 本地缓存与墓碑的定期清理间隔(惰性删除清不掉冷 key)
+  janitorInterval: 5s
+
+demo:
+  # 给每次数据库查询注入固定延迟, 仅用于演示。
+  # 调到 300ms 可以稳定复现「慢回源把旧值写回缓存」的时序问题,
+  # 配合 /stats 里的 fillDropped 观察墓碑是否生效。
+  dbLatency: 0s

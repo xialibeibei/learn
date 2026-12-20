@@ -1,0 +1,173 @@
+# MySQL binlog -> Debezium -> Kafka -> Logstash -> Elasticsearch
+#
+# 说明:
+# 1. 不写 version 字段: Compose Spec 已废弃该字段, 新版 docker compose 会告警
+# 2. 不固定容器 IP: 用服务名做 DNS 即可, 同时避免与 demo3/demo4 的 177.178.0.0/16 网段冲突
+# 3. 宿主机端口统一用 1xxxx 段(13308/19092/18083/19200/15601/19600), 避开 demo1~demo4
+#    以及常用端口(3306/9200/9092/8083/5601)。容器内端口保持默认值不变。
+# 4. 改这里的宿主机端口时, 必须同步改 rebuild.sh / verify.sh 里的 ES_PORT / CONNECT_PORT
+#    与 README 的端口表, 否则脚本会连到不存在的端口, 表现为"ES 就绪等待超时 / 索引模板没建出来"
+services:
+  # ---------------------------------------------------------------- MySQL 源库
+  mysql:
+    image: mysql:8.0.29
+    container_name: binlog-sync-mysql
+    ports:
+      - 13308:3306
+    environment:
+      - MYSQL_ROOT_PASSWORD=123456
+      - MYSQL_DATABASE=app_db # 业务库, 与 init.sql 保持一致
+      - MYSQL_USER=app # 业务账号(仅用于手工造数据)
+      - MYSQL_PASSWORD=app
+      - TZ=Asia/Shanghai
+    command:
+      - --server-id=1 # 作为 binlog 主库的唯一 id, 不能与 Debezium 的 database.server.id 相同
+      - --log-bin=mysql-bin # 开启 binlog
+      - --binlog-format=ROW # Debezium 只能解析 ROW 格式
+      - --binlog-row-image=FULL # 保证 UPDATE/DELETE 事件里带上全部列(否则 before 不全)
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      # 8.0.29 仍支持 mysql_native_password; 用它可避开 caching_sha2_password
+      # 在非 SSL 连接下需要 allowPublicKeyRetrieval 的坑
+      - --default-authentication-plugin=mysql_native_password
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p123456"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks:
+      - binlog_sync_net
+
+  # ------------------------------------------------------- Kafka (KRaft 单节点)
+  # 用 KRaft 模式, 省掉 zookeeper 容器
+  kafka:
+    image: quay.io/debezium/kafka:2.7
+    container_name: binlog-sync-kafka
+    ports:
+      - 19092:19092 # EXTERNAL listener, 宿主机侧的 Kafka 客户端用
+    environment:
+      - CLUSTER_ID=oh-sxaDRTcyAr6pFRbXyzA # KRaft 集群 id, 设置该变量即启用 KRaft
+      - NODE_ID=1
+      - NODE_ROLE=combined # 单节点同时兼任 broker 和 controller
+      - KAFKA_CONTROLLER_QUORUM_VOTERS=1@kafka:9093
+      # 三套 listener:
+      #   PLAINTEXT  容器网络内互访, connect / logstash 用的就是 kafka:9092
+      #   CONTROLLER KRaft 选举内部通道
+      #   EXTERNAL   宿主机访问用, advertised 必须是宿主机能连通的地址;
+      #              只做端口映射而不加这条, 客户端从 metadata 拿到的仍是
+      #              kafka:9092, 在宿主机上解析不了, 表现为连接超时
+      - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      - KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER
+      - KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT
+      - KAFKA_LISTENERS=PLAINTEXT://kafka:9092,CONTROLLER://kafka:9093,EXTERNAL://0.0.0.0:19092
+      # 远程访问时把 KAFKA_ADVERTISED_HOST 设成服务器 IP, 例如 export KAFKA_ADVERTISED_HOST=10.160.22.80
+      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092,EXTERNAL://${KAFKA_ADVERTISED_HOST:-localhost}:19092
+      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1
+      - KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1
+      - KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1
+    healthcheck:
+      test: ["CMD", "/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:9092", "--list"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+    networks:
+      - binlog_sync_net
+
+  # ------------------------------------------- Kafka Connect (内置 Debezium 连接器)
+  connect:
+    image: quay.io/debezium/connect:2.7
+    container_name: binlog-sync-connect
+    ports:
+      - 18083:8083 # Connect REST API, 用于注册/查看 connector
+    environment:
+      - BOOTSTRAP_SERVERS=kafka:9092
+      - GROUP_ID=binlog-sync
+      # Connect 自身的三个内部 topic
+      - CONFIG_STORAGE_TOPIC=connect_configs
+      - OFFSET_STORAGE_TOPIC=connect_offsets
+      - STATUS_STORAGE_TOPIC=connect_statuses
+      # 单节点, 内部 topic 副本数只能是 1
+      - CONFIG_STORAGE_REPLICATION_FACTOR=1
+      - OFFSET_STORAGE_REPLICATION_FACTOR=1
+      - STATUS_STORAGE_REPLICATION_FACTOR=1
+    depends_on:
+      kafka:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+    networks:
+      - binlog_sync_net
+
+  # ------------------------------------------------------------ Elasticsearch
+  es:
+    image: docker.elastic.co/elasticsearch/elasticsearch:7.17.22
+    container_name: binlog-sync-es
+    environment:
+      - node.name=es
+      - cluster.name=binlog-sync-cluster
+      - discovery.type=single-node # 单节点, demo 场景无需组集群
+      - xpack.security.enabled=false # demo 关闭鉴权, 生产务必开启
+      - bootstrap.memory_lock=true
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    ports:
+      - 19200:9200
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+    networks:
+      - binlog_sync_net
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:7.17.22
+    container_name: binlog-sync-kibana
+    ports:
+      - 15601:5601
+    environment:
+      - SERVER_NAME=kibana.localhost
+      - ELASTICSEARCH_HOSTS=http://es:9200
+      - I18N_LOCALE=zh-CN
+    depends_on:
+      es:
+        condition: service_healthy
+    networks:
+      - binlog_sync_net
+
+  # -------------------------------------- Logstash: Kafka -> Elasticsearch 落库
+  logstash:
+    image: docker.elastic.co/logstash/logstash:7.17.22
+    container_name: binlog-sync-logstash
+    ports:
+      - 19600:9600 # Logstash 监控 API
+    environment:
+      - "LS_JAVA_OPTS=-Xms256m -Xmx256m"
+      - xpack.monitoring.enabled=false
+    volumes:
+      - ./logstash.conf:/usr/share/logstash/pipeline/logstash.conf
+    depends_on:
+      kafka:
+        condition: service_healthy
+      es:
+        condition: service_healthy
+    networks:
+      - binlog_sync_net
+
+volumes:
+  mysql_data:
+    driver: local
+  es_data:
+    driver: local
+
+networks:
+  binlog_sync_net:
+    driver: bridge

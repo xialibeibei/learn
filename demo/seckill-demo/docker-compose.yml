@@ -1,0 +1,95 @@
+# seckill demo 的依赖环境: MySQL + Redis + RocketMQ
+#
+# MySQL/Redis 的端口特意避开默认值防止冲突; RocketMQ 的端口(9876/10911)必须保持默认,
+# 因为 broker 注册到 nameserver 的端口号是固定的, 改了宿主机映射端口客户端就连不上。
+services:
+  mysql:
+    image: mysql:8.0.29
+    container_name: seckill-mysql
+    ports:
+      - 3310:3306
+    environment:
+      - MYSQL_ROOT_PASSWORD=123456
+      - MYSQL_DATABASE=seckill_db
+      - MYSQL_USER=seckill
+      - MYSQL_PASSWORD=seckill
+      - TZ=Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      # 秒杀会有大量并发短事务, 放开连接数上限避免压测时被连接数卡住
+      - --max-connections=1000
+      - --default-authentication-plugin=mysql_native_password
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p123456"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: seckill-redis
+    ports:
+      - 6381:6379
+    command:
+      # 库存 key 绝不能被当成普通缓存淘汰掉, 详见 flash-sale.md 的 4.7 节
+      - redis-server
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - noeviction
+      - --appendonly
+      - "no"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ------------------------------------------------- RocketMQ NameServer
+  rmqnamesrv:
+    image: apache/rocketmq:4.9.7
+    container_name: seckill-rmqnamesrv
+    ports:
+      - 9876:9876
+    environment:
+      - JAVA_OPT_EXT=-server -Xms256m -Xmx256m -Xmn128m
+    command: sh mqnamesrv
+
+  # ----------------------------------------------------- RocketMQ Broker
+  # 启动较慢(通常 20~40 秒), 服务端已内置连接重试, 不必手工等待
+  rmqbroker:
+    image: apache/rocketmq:4.9.7
+    container_name: seckill-rmqbroker
+    ports:
+      - 10909:10909
+      - 10911:10911
+      - 10912:10912
+    environment:
+      - NAMESRV_ADDR=rmqnamesrv:9876
+      - JAVA_OPT_EXT=-server -Xms512m -Xmx512m -Xmn256m
+    volumes:
+      # 关键: 必须挂载自定义配置来指定 brokerIP1, 详见 broker.conf 里的说明
+      - ./broker.conf:/home/rocketmq/rocketmq-4.9.7/conf/broker.conf
+    depends_on:
+      - rmqnamesrv
+    command: sh mqbroker -c /home/rocketmq/rocketmq-4.9.7/conf/broker.conf
+
+  # -------------------------------------------------- RocketMQ 控制台(可选)
+  # 打开 http://127.0.0.1:9090 可以看主题、消费组、堆积量、重试与死信队列
+  rmqdashboard:
+    image: apacherocketmq/rocketmq-dashboard:latest
+    container_name: seckill-rmqdashboard
+    ports:
+      - 9090:8080
+    environment:
+      - JAVA_OPTS=-Drocketmq.namesrv.addr=rmqnamesrv:9876 -Dcom.rocketmq.sendMessageWithVIPChannel=false
+    depends_on:
+      - rmqnamesrv
+
+volumes:
+  mysql_data:
+    driver: local

@@ -1,0 +1,132 @@
+# seckill demo 配置文件
+#
+# 加载优先级: 环境变量 > 本文件 > 代码内置默认值
+# 可用环境变量:
+#   SECKILL_SERVER_ADDR   如 :8080
+#   SECKILL_MYSQL_DSN
+#   SECKILL_REDIS_ADDR
+#   SECKILL_REDIS_PASSWORD
+#   SECKILL_ROCKETMQ_NAMESERVERS  多个地址用逗号分隔
+#   SECKILL_ROCKETMQ_ENABLED      true / false
+#   SECKILL_PAYMENT_NOTIFY_SECRET 支付回调验签密钥
+
+server:
+  addr: ":8080"
+  readTimeout: 5s
+  writeTimeout: 5s
+  shutdownTimeout: 10s
+
+mysql:
+  dsn: "seckill:seckill@tcp(127.0.0.1:3310)/seckill_db?parseTime=true&charset=utf8mb4&loc=Local&timeout=3s&readTimeout=3s&writeTimeout=3s"
+  # 秒杀是大量短事务, 连接数要够, 但也不能超过 MySQL 的 max_connections
+  maxOpenConns: 128
+  maxIdleConns: 32
+  connMaxLifetime: 30m
+
+redis:
+  addr: "127.0.0.1:6381"
+  password: ""
+  db: 0
+  poolSize: 128
+  dialTimeout: 2s
+  readTimeout: 1s
+  writeTimeout: 1s
+
+seckill:
+  # 演示用的活动 id, 与 init.sql 中的初始数据对应
+  activityID: 1
+  # 本地售罄标记的有效期: 售罄后这段时间内的请求在进程内直接短路, 不再打 Redis。
+  # 不能太长, 否则库存回补后仍会误判为售罄。
+  soldOutFlagTTL: 3s
+  # 单次秒杀请求的处理超时
+  requestTimeout: 3s
+  # 下单后的支付时限, 超时即关单并回补库存。
+  # 生产环境一般 15~30 分钟; 这里配成 1m 是为了能在一两分钟内观察到关单效果。
+  # 顺便说一句, 1m 正好命中 RocketMQ 的第 5 个延迟级别, 没有取整误差。
+  payExpire: 1m
+
+# MQ 削峰。设为 false 时服务照常启动, 只是 mode=async 的请求会被拒绝,
+# 这样没有 RocketMQ 环境也能跑同步模式和超卖对照实验。
+rocketmq:
+  enabled: true
+  nameServers:
+    - "127.0.0.1:9876"
+  topic: "seckill_order"
+  producerGroup: "seckill_producer"
+  consumerGroup: "seckill_consumer"
+  # 同步发送的超时与重试。不宜设大: 发送重试会拉长下单接口的响应时间
+  sendTimeout: 3s
+  sendRetry: 2
+  # 消费并发度 —— 这个值就是「峰被削成多平」, 调大吞吐高但 DB 压力大。
+  # 建议不超过 mysql.maxOpenConns, 否则消费者会卡在等连接上。
+  consumeGoroutines: 16
+  consumeTimeout: 1m
+  # 超过该重投次数就不再重试, 转入死信处理(回补库存 + 记失败结果)
+  maxReconsumeTimes: 3
+  # 处理结果的保留时长, 客户端需要在这个窗口内完成轮询
+  resultTTL: 10m
+  # broker 容器启动慢, 启动阶段带重试地连接
+  startupRetry: 10
+  startupBackoff: 3s
+  # RocketMQ 客户端日志级别, 压测时建议 warn 以上, 否则刷屏
+  logLevel: "warn"
+
+# 超时关单。连接参数复用上面的 rocketmq 段, 这里只配关单自己的部分。
+#
+# 两条通道同时工作:
+#   延迟消息  到期即触发, 及时, 但依赖 MQ
+#   ZSET 扫描 不依赖 MQ, 是正确性的最终保证, 延迟 = scanInterval
+# rocketmq.enabled 为 false 时只剩扫描通道, 关单依然正确, 只是没那么及时。
+closing:
+  enabled: true
+  # 必须与下单 topic 分开: 关单消息不能被下单洪峰堵住
+  topic: "seckill_close"
+  producerGroup: "seckill_close_producer"
+  consumerGroup: "seckill_close_consumer"
+  # 兜底扫描间隔, 决定关单的最坏延迟。调小更及时, 但 Redis 空转的次数也更多
+  scanInterval: 5s
+  # 单批取出的到期任务数
+  scanBatch: 200
+  # 租约时长, 必须大于 scanInterval: 否则上一批还没处理完就被下一轮重复取到。
+  # 也不宜过长, 实例宕机后要等租约到期才能被其他实例接管。
+  scanLease: 30s
+
+  # 第三条通道: 直接扫订单表, 修复前两条通道都没登记上的订单。
+  #
+  # 前两条通道都建立在「下单成功后登记了关单任务」这个前提上, 而登记本身
+  # 也会失败(订单事务已提交, 紧接着 Redis 与 MQ 同时不可用)。这类订单
+  # 没有任何通道认领, 只有查订单表才能找到。
+  # 正常情况下它应该什么都扫不到, 扫到就是告警信号。
+  dbSweep:
+    enabled: true
+    # 扫表比扫 ZSET 重得多, 它是修复通道不是主通道, 间隔要明显更长
+    interval: 1m
+    batch: 500
+    # 宽限期: 只处理到期超过这么久仍未支付的订单。
+    # 少了它, 每轮都会扫出一堆正被前两条通道处理的订单, 白耗数据库资源
+    grace: 2m
+    # 扫表锁的有效期, 需略大于单轮扫描耗时。
+    # 这把锁只是避免多实例重复扫表的负载优化, 关单的正确性不依赖它
+    lockTTL: 2m
+
+# 支付链路。
+payment:
+  enabled: true
+  # 回调验签密钥。生产环境必须用 SECKILL_PAYMENT_NOTIFY_SECRET 注入并定期轮换,
+  # 写在这里只是为了让 demo 能一键跑起来
+  notifySecret: "demo-notify-secret-change-me"
+  # 允许的回调时间偏差, 超出即当重放拒绝。
+  # 太大等于没有防重放, 太小又会被正常的时钟误差误伤
+  maxSkew: 5m
+  # 模拟渠道保留交易记录的时长, 应明显长于 seckill.payExpire
+  channelTTL: 2h
+  # 关单前是否必须与渠道对账。
+  #
+  # 强烈建议开启。本地「未支付」的真实含义只是「我们没收到回调」,
+  # 直接据此关单回补库存, 就会把用户已经付过钱的订单关掉 —— 钱收了、货没了,
+  # 只能退款赔笑脸。开启后关单前会先查渠道, 并主动请求渠道关闭交易,
+  # 渠道确认关闭之后才动本地状态。
+  #
+  # 代价是每次关单多一次跨网络调用, 且渠道故障期间关单会暂停(库存多占一会儿)。
+  # 这个代价是划算的: 少卖几件 vs 资损加客诉。
+  checkBeforeClose: true

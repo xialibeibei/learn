@@ -1,0 +1,56 @@
+# multi-cache demo 的依赖环境: MySQL + Redis
+#
+# 端口特意避开默认值, 也避开 seckill-demo(3310/6381)、feed-demo(3311/6382)、
+# im-demo(3312/6383), 四套 demo 可以同时跑。
+services:
+  mysql:
+    image: mysql:8.0.29
+    container_name: multi-cache-mysql
+    ports:
+      - 3313:3306
+    environment:
+      - MYSQL_ROOT_PASSWORD=123456
+      - MYSQL_DATABASE=cache_db
+      - MYSQL_USER=cache
+      - MYSQL_PASSWORD=cache
+      - TZ=Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --max-connections=500
+      - --default-authentication-plugin=mysql_native_password
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p123456"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    # 必须是 7.x: 失效广播可选启用 sharded pub/sub(SPUBLISH/SSUBSCRIBE),
+    # 它是 Redis 7.0 才引入的, 用来避免 Cluster 下 PUBLISH 向全集群广播。
+    image: redis:7.2-alpine
+    container_name: multi-cache-redis
+    ports:
+      - 6384:6379
+    command:
+      - redis-server
+      - --maxmemory
+      - 256mb
+      # 商品缓存是纯缓存型数据, 丢了可以从 DB 重建, 用 allkeys-lru 即可。
+      # 注意: 被淘汰的 key 不会通知到各实例的 L1, 这也是 L1 必须有独立 TTL 的原因之一。
+      - --maxmemory-policy
+      - allkeys-lru
+      - --appendonly
+      - "no"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  mysql_data:
+    driver: local
